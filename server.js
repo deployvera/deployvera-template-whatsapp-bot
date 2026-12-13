@@ -9,11 +9,16 @@ const MAX_BODY = 1_000_000;
 
 // Meta retries a delivery that is not answered with 200 quickly, so the same message can arrive twice.
 const seen = new Set();
-function firstTime(id) {
-  if (seen.has(id)) return false;
+function markSeen(id) {
   seen.add(id);
   if (seen.size > 5000) seen.delete(seen.values().next().value);
-  return true;
+}
+
+function sameSecret(given, secret) {
+  if (!secret) return false;
+  const a = Buffer.from(String(given ?? ""));
+  const b = Buffer.from(secret);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export function validSignature(raw, header, secret) {
@@ -35,18 +40,27 @@ async function sendText(to, body) {
     body: JSON.stringify({ messaging_product: "whatsapp", to, type: "text", text: { body } }),
   });
   if (!res.ok) console.error("send failed", res.status, await res.text());
+  return res.ok;
 }
 
 async function handle(payload) {
   for (const entry of payload.entry ?? []) {
     for (const change of entry.changes ?? []) {
       for (const msg of change.value?.messages ?? []) {
-        if (msg.type !== "text" || !firstTime(msg.id)) continue;
-        await sendText(msg.from, await replyTo(msg.text.body));
+        if (msg.type !== "text" || seen.has(msg.id)) continue;
+        // Mark only after a successful send, so a failed reply can be retried by Meta.
+        if (await sendText(msg.from, await replyTo(msg.text.body))) markSeen(msg.id);
       }
     }
   }
 }
+
+/** Path of a request, or null when the target cannot be parsed (e.g. "GET //"). */
+function pathOf(req) {
+  try { return new URL(req.url, "http://localhost").pathname; } catch { return null; }
+}
+
+process.on("unhandledRejection", (err) => console.error("unhandled rejection", err));
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -63,15 +77,16 @@ function readBody(req) {
 }
 
 export const server = http.createServer(async (req, res) => {
+  const pathname = pathOf(req);
+  if (pathname === "/health") return res.end("ok");
+  if (pathname !== "/webhook") { res.statusCode = pathname === null ? 400 : 404; return res.end(); }
   const url = new URL(req.url, "http://localhost");
-  if (url.pathname === "/health") return res.end("ok");
-  if (url.pathname !== "/webhook") { res.statusCode = 404; return res.end(); }
 
   if (req.method === "GET") {
-    const ok = WHATSAPP_VERIFY_TOKEN && url.searchParams.get("hub.mode") === "subscribe"
-      && url.searchParams.get("hub.verify_token") === WHATSAPP_VERIFY_TOKEN;
-    res.statusCode = ok ? 200 : 403;
-    return res.end(ok ? url.searchParams.get("hub.challenge") ?? "" : "forbidden");
+    const ok = url.searchParams.get("hub.mode") === "subscribe"
+      && sameSecret(url.searchParams.get("hub.verify_token"), WHATSAPP_VERIFY_TOKEN);
+    res.writeHead(ok ? 200 : 403, { "Content-Type": "text/plain" });
+    return res.end(ok ? String(url.searchParams.get("hub.challenge") ?? "") : "forbidden");
   }
   if (req.method !== "POST") { res.statusCode = 405; return res.end(); }
 
